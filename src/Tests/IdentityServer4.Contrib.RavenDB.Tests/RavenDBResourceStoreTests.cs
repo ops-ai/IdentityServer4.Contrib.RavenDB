@@ -20,6 +20,7 @@ namespace IdentityServer4.Contrib.RavenDB.Tests
     [Collection("IdentityServer4 Tests")]
     public class RavenDBResourceStoreTests : RavenIdentityServerTestBase
     {
+        private static readonly string[] RequestedScopeNames = { "read", "missing", "other" };
         protected readonly ILoggerFactory _loggerFactory;
         protected readonly IDocumentStore _documentStore;
         private readonly IResourceStore _resourceStore;
@@ -51,7 +52,7 @@ namespace IdentityServer4.Contrib.RavenDB.Tests
                 session.SaveChanges();
             }
 
-            var scopes = await _resourceStore.FindApiScopesByNameAsync(new[] { "read", "missing", "other" });
+            var scopes = await _resourceStore.FindApiScopesByNameAsync(RequestedScopeNames);
 
             Assert.Equal("read", Assert.Single(scopes).Name);
             Assert.Empty(await _resourceStore.FindApiScopesByNameAsync(Array.Empty<string>()));

@@ -23,6 +23,19 @@ def production_sources():
     }
 
 
+def read_lines(package):
+    lines = {}
+    for cls in package.findall("classes/class"):
+        path = cls.attrib["filename"].replace("\\", "/")
+        for line in cls.findall("lines/line"):
+            number, hits = int(line.attrib["number"]), int(line.attrib["hits"])
+            if number < 1 or hits < 0:
+                raise ValueError("Invalid coverage location")
+            key = path, number
+            lines[key] = lines.get(key, False) or hits > 0
+    return lines
+
+
 def verify(results, expected):
     # The TRX logger may also make nested copies of the original attachment.
     reports = list(results.glob("*/coverage.cobertura.xml"))
@@ -33,17 +46,8 @@ def verify(results, expected):
     if len(packages) != 1 or packages[0].get("name") != PROJECT:
         raise ValueError("Missing or unexpected production assembly")
 
-    lines = {}
-    for cls in packages[0].findall("classes/class"):
-        path = cls.attrib["filename"].replace("\\", "/")
-        for line in cls.findall("lines/line"):
-            number, hits = int(line.attrib["number"]), int(line.attrib["hits"])
-            if number < 1 or hits < 0:
-                raise ValueError("Invalid coverage location")
-            key = path, number
-            lines[key] = lines.get(key, False) or hits > 0
-
-    actual = {path for path, _ in lines}
+    lines = read_lines(packages[0])
+    actual = {location[0] for location in lines}
     if not lines or actual != expected:
         raise ValueError(f"Missing or unexpected coverage sources: {sorted(actual ^ expected)}")
     covered, total = sum(lines.values()), len(lines)

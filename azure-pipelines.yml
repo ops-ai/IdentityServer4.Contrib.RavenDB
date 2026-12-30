@@ -42,6 +42,7 @@ steps:
       sonar.qualitygate.timeout=300
       sonar.dependencyCheck.reportPath=$(dependencyReports)/dependency-check-report.xml
       sonar.dependencyCheck.htmlReportPath=$(dependencyReports)/dependency-check-report.html
+      sonar.python.coverage.reportPaths=$(coverageRun)/python-coverage.xml
       sonar.coverageReportPaths=$(coverageRun)/reports/SonarQube.xml
       sonar.coverage.exclusions="**Tests*.cs"
 
@@ -95,11 +96,25 @@ steps:
     projects: '$(solution)'
     arguments: '-c $(buildConfiguration)'
 
-- script: python -m unittest discover -s scripts
-  displayName: Test the coverage guard
-
-- script: python scripts/check_coverage.py "$(coverageRun)"
-  displayName: Run all store tests and require over 80% line coverage
+- pwsh: |
+    $wheel = "$(Agent.TempDirectory)/coverage-7.16.2-py3-none-any.whl"
+    $sha256 = '11d28e9123a9156cb405d8d27b44256c9a58fb5decc2073a8f17862057e3aa0f'
+    Invoke-WebRequest -Uri 'https://files.pythonhosted.org/packages/3f/0c/7a64e1ac90541a8edf50daef0914848011fb057a5bf55284a4811e21939a/coverage-7.16.2-py3-none-any.whl' -OutFile $wheel -MaximumRetryCount 3
+    if ((Get-FileHash $wheel -Algorithm SHA256).Hash -ne $sha256) { throw 'Coverage wheel checksum mismatch' }
+    $env:PYTHONPATH = $wheel
+    $env:PYTHONDONTWRITEBYTECODE = '1'
+    $env:COVERAGE_FILE = "$(Agent.TempDirectory)/.coverage-$(System.JobId)-$(System.JobAttempt)"
+    python -m coverage run --branch --include='scripts/*.py' -m unittest discover -s scripts
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    python -m coverage run --branch --append --include='scripts/*.py' scripts/check_coverage.py "$(coverageRun)"
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    python -m coverage xml -o "$(coverageRun)/python-coverage.xml"
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    foreach ($file in 'scripts/check_coverage.py', 'scripts/test_check_coverage.py') {
+      python -m coverage report --precision=2 --fail-under=81 $file
+      if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    }
+  displayName: Verify store and guard tests with over 80% coverage
 
 - task: PublishTestResults@2
   condition: succeededOrFailed()

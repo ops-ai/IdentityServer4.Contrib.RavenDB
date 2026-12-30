@@ -1,4 +1,6 @@
 from pathlib import Path
+import runpy
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -69,6 +71,35 @@ class CoverageTests(unittest.TestCase):
                 f'passed="{passed}"/></ResultSummary></TestRun>')
             with self.assertRaisesRegex(ValueError, "failures or skips"):
                 verify_tests(self.results)
+
+    def test_invalid_line_or_hit_count_fails(self):
+        for number, hits in [(0, 1), (1, -1)]:
+            self.write([(number, hits)])
+            with self.assertRaisesRegex(ValueError, "Invalid coverage location"):
+                verify(self.results, self.sources)
+
+    def test_invalid_branch_counts_fail(self):
+        for covered, total in [(0, 0), (2, 1), (-1, 2)]:
+            self.write([(1, 1)])
+            report = ET.parse(self.report)
+            report.getroot().set("branches-covered", str(covered))
+            report.getroot().set("branches-valid", str(total))
+            report.write(self.report)
+            with self.assertRaisesRegex(ValueError, "Invalid branch coverage"):
+                verify(self.results, self.sources)
+
+    def test_cli_rejects_new_project_before_running_tests(self):
+        script = Path(__file__).with_name("check_coverage.py")
+        destination = self.results / "fresh"
+        projects = [f"src/{PROJECT}/{PROJECT}.csproj",
+                    f"src/Tests/{PROJECT}.Tests/{PROJECT}.Tests.csproj", "src/Extra.csproj"]
+        with patch.object(sys, "argv", [str(script), str(destination)]), \
+                patch("subprocess.check_output", return_value="\0".join(projects)), \
+                patch("subprocess.run") as dotnet:
+            with self.assertRaisesRegex(ValueError, "inventory"):
+                runpy.run_path(str(script), run_name="__main__")
+            dotnet.assert_not_called()
+        self.assertFalse(destination.exists())
 
     def test_existing_directory_cannot_supply_stale_evidence(self):
         self.write([(1, 1)])
