@@ -29,15 +29,16 @@ steps:
     & "$(Agent.TempDirectory)/gitversion/dotnet-gitversion.exe" /output buildserver /updateassemblyinfo src/IdentityServer4.Contrib.RavenDB/Properties/AssemblyInfo.cs
   displayName: GitVersion
 
-- task: SonarCloudPrepare@5
+- task: SonarQubePrepare@7
   inputs:
-    SonarCloud: 'SonarCloud'
-    organization: 'ops-ai'
+    SonarQube: 'SonarQube'
     scannerMode: 'dotnet'
     projectKey: 'ops-ai_identityserver4-ravendb'
-    projectName: 'IdentityServer4 RavenDB'
+    projectName: 'IdentityServer4.Contrib.RavenDB'
     projectVersion: '0.1'
     extraProperties: |
+      sonar.qualitygate.wait=true
+      sonar.qualitygate.timeout=300
       sonar.dependencyCheck.reportPath=$(Agent.BuildDirectory)\dependency-check-report.xml
       sonar.dependencyCheck.htmlReportPath=$(Agent.BuildDirectory)\dependency-check-report.html
       sonar.coverageReportPaths=$(coverageRun)/reports/SonarQube.xml
@@ -84,9 +85,11 @@ steps:
     targetdir: '$(coverageRun)/reports'
     reporttypes: 'SonarQube'
 
-- task: SonarCloudAnalyze@5
+- task: SonarQubeAnalyze@7
+  inputs:
+    jdkversion: 'JAVA_HOME_21_X64'
 
-- task: SonarCloudPublish@5
+- task: SonarQubePublish@7
   inputs:
     pollingTimeoutSec: '300'
 
