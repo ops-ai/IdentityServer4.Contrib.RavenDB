@@ -20,6 +20,7 @@ namespace IdentityServer4.Contrib.RavenDB.Tests
     [Collection("IdentityServer4 Tests")]
     public class RavenDBResourceStoreTests : RavenIdentityServerTestBase
     {
+        private static readonly string[] RequestedScopeNames = { "read", "missing", "other" };
         protected readonly ILoggerFactory _loggerFactory;
         protected readonly IDocumentStore _documentStore;
         private readonly IResourceStore _resourceStore;
@@ -34,6 +35,28 @@ namespace IdentityServer4.Contrib.RavenDB.Tests
             _identityStoreOptions = Microsoft.Extensions.Options.Options.Create(new IdentityStoreOptions { DatabaseName = database });
 
             _resourceStore = new RavenDBResourceStore(_loggerFactory.CreateLogger<RavenDBResourceStore>(), _documentStore, _identityStoreOptions);
+        }
+
+        [Fact]
+        public async Task FindApiScopesByNameAsyncReturnsOnlyRequestedScopesInConfiguredDatabase()
+        {
+            using (var session = _documentStore.OpenSession())
+            {
+                session.Store(new ApiScope { Name = "other" }, "Scopes/other");
+                session.SaveChanges();
+            }
+            using (var session = _documentStore.OpenSession(database))
+            {
+                session.Store(new ApiScope { Name = "read" }, "Scopes/read");
+                session.Store(new ApiScope { Name = "write" }, "Scopes/write");
+                session.SaveChanges();
+            }
+
+            var scopes = await _resourceStore.FindApiScopesByNameAsync(RequestedScopeNames);
+
+            Assert.Equal("read", Assert.Single(scopes).Name);
+            Assert.Empty(await _resourceStore.FindApiScopesByNameAsync(Array.Empty<string>()));
+            await Assert.ThrowsAsync<ArgumentException>(() => _resourceStore.FindApiScopesByNameAsync(null));
         }
 
         [Fact(DisplayName = "FindApiResourceAsync should return resource")]

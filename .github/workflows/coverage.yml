@@ -1,0 +1,32 @@
+name: RavenDB integration coverage
+
+on:
+  pull_request:
+    branches: [develop]
+  push:
+    branches: [develop]
+
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          dotnet-version: 10.0.x
+      - run: python3 -m unittest discover -s scripts
+      - run: dotnet build src/IdentityServer4.Contrib.RavenDB.sln -c Release
+      - name: Run all store tests and require over 80% line coverage
+        run: python3 scripts/check_coverage.py "$RUNNER_TEMP/coverage"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always()
+        with:
+          name: coverage-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/coverage/*.trx
+            ${{ runner.temp }}/coverage/*/coverage.cobertura.xml
+          if-no-files-found: error

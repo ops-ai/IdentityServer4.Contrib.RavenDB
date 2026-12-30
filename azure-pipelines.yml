@@ -1,63 +1,94 @@
-# ASP.NET Core (.NET Framework)
-# Build and test ASP.NET Core projects targeting the full .NET Framework.
-# Add steps that publish symbols, save build artifacts, and more:
-# https://docs.microsoft.com/azure/devops/pipelines/languages/dotnet-core
-
 trigger:
+- develop
+
+pr:
 - develop
 
 pool:
   vmImage: 'windows-latest'
 
 variables:
-  solution: '**/*.sln'
-  buildPlatform: 'Any CPU'
+  solution: 'src/IdentityServer4.Contrib.RavenDB.sln'
   buildConfiguration: 'Release'
+  dependencyReports: '$(Agent.TempDirectory)/dependencies-$(Build.BuildId)-$(System.JobId)-$(System.JobAttempt)'
+  coverageRun: '$(Agent.TempDirectory)/coverage-$(Build.BuildId)-$(System.JobId)-$(System.JobAttempt)'
 
 steps:
-- task: NuGetToolInstaller@1
-  inputs:
-    versionSpec: 
-    checkLatest: true
-
-- task: GitVersion@5
-  inputs:
-    runtime: 'core'
-    updateAssemblyInfo: true
-    updateAssemblyInfoFilename: 'AssemblyInfo.cs'
-    additionalArguments: '/output buildserver'
+- checkout: self
+  clean: true
+  fetchDepth: 0
+  fetchTags: true
 
 - task: UseDotNet@2
   inputs:
     packageType: 'sdk'
-    version: '5.0.100'
+    version: '10.0.x'
 
-- task: SonarCloudPrepare@1
+- pwsh: |
+    dotnet tool install GitVersion.Tool --tool-path "$(Agent.TempDirectory)/gitversion" --version 5.12.0 --allow-roll-forward
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    & "$(Agent.TempDirectory)/gitversion/dotnet-gitversion.exe" /output buildserver /updateassemblyinfo src/IdentityServer4.Contrib.RavenDB/Properties/AssemblyInfo.cs
+  displayName: GitVersion
+
+- task: SonarQubePrepare@7
   inputs:
-    SonarCloud: 'SonarCloud'
-    organization: 'ops-ai'
-    scannerMode: 'MSBuild'
+    SonarQube: 'SonarQube'
+    scannerMode: 'dotnet'
     projectKey: 'ops-ai_identityserver4-ravendb'
-    projectName: 'IdentityServer4 RavenDB'
+    projectName: 'IdentityServer4.Contrib.RavenDB'
     projectVersion: '0.1'
     extraProperties: |
-      sonar.dependencyCheck.reportPath=$(Agent.BuildDirectory)\dependency-check-report.xml
-      sonar.dependencyCheck.htmlReportPath=$(Agent.BuildDirectory)\dependency-check-report.html
-      sonar.coverageReportPaths=$(Agent.TempDirectory)\SonarQube.xml
+      sonar.qualitygate.wait=true
+      sonar.qualitygate.timeout=300
+      sonar.dependencyCheck.reportPath=$(dependencyReports)/dependency-check-report.xml
+      sonar.dependencyCheck.htmlReportPath=$(dependencyReports)/dependency-check-report.html
+      sonar.python.coverage.reportPaths=$(coverageRun)/python-coverage.xml
+      sonar.coverageReportPaths=$(coverageRun)/reports/SonarQube.xml
       sonar.coverage.exclusions="**Tests*.cs"
 
-- task: dependency-check-build-task@5
-  inputs:
-    projectName: '$(Build.DefinitionName)'
-    scanPath: '$(build.artifactstagingdirectory)'
-    format: 'ALL'
-    additionalArguments: '--disableBundleAudit --disableRubygems --disableNodeJS --disablePyPkg --disablePyDist --out "$(Agent.BuildDirectory)"'
-  continueOnError: true
+- pwsh: |
+    $env:JAVA_HOME = $env:JAVA_HOME_21_X64
+    if (!(Test-Path "$env:JAVA_HOME/bin/java.exe")) { throw 'JDK 21 is required' }
+    $version = '13.0.0'
+    $sha256 = '44d920d1ec03e948df862a253f0912782a31b9beee8a7c8895b9cb95760176ed'
+    $tool = New-Item -ItemType Directory -Path "$(Agent.TempDirectory)/odc-$(System.JobId)-$(System.JobAttempt)"
+    $archive = Join-Path $tool 'odc.zip'
+    Invoke-WebRequest -Uri "https://github.com/dependency-check/DependencyCheck/releases/download/v$version/dependency-check-$version-release.zip" -OutFile $archive -MaximumRetryCount 3
+    if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $sha256) { throw 'Dependency-Check checksum mismatch' }
+    Expand-Archive $archive -DestinationPath $tool
 
-- task: NuGetCommand@2
-  inputs:
-    command: 'restore'
-    restoreSolution: '$(solution)'
+    $project = 'RavenDB-$(Build.BuildId)-$(System.JobAttempt)'
+    $reports = New-Item -ItemType Directory -Path '$(dependencyReports)'
+    $feed = 'https://dependency-check.github.io/DependencyCheck_Builder/nvd_cache/nvdcve-{0}.json.gz'
+    & (Join-Path $tool "dependency-check/bin/dependency-check.bat") --project $project --scan src --out $reports.FullName `
+      --format ALL --nvdDatafeed $feed --exclude '**/bin/**' --exclude '**/obj/**' --exclude '**/TestResults/**' `
+      --disableBundleAudit --disableRubygems --disableNodeJS --disablePyPkg --disablePyDist
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+    $prefix = Join-Path $reports 'dependency-check-report'
+    $json = Get-Content "$prefix.json" -Raw | ConvertFrom-Json
+    [xml]$xml = Get-Content "$prefix.xml" -Raw
+    $html = Get-Content "$prefix.html" -Raw
+    if ($json.projectInfo.name -ne $project -or $xml.analysis.projectInfo.name -ne $project -or
+        !$html.Contains($project) -or !$html.TrimEnd().EndsWith('</html>')) { throw 'Invalid dependency reports' }
+    $dependencies = $json.dependencies
+    $xmlDependencies = $xml.analysis.dependencies.dependency
+    if (!$dependencies.Count -or $dependencies.Count -ne $xmlDependencies.Count -or
+        (Compare-Object $dependencies.filePath $xmlDependencies.filePath)) {
+      throw 'Empty or inconsistent dependency reports'
+    }
+    $expected = git ls-files -- 'src/*.csproj' | Resolve-Path | ForEach-Object Path
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    $actual = $dependencies.filePath | Where-Object { $_ -like '*.csproj' } | Sort-Object -Unique
+    if (!$expected -or !$actual -or (Compare-Object $expected $actual)) { throw 'Incomplete .NET project scan' }
+    Write-Host "Verified $($dependencies.Count) dependencies for $project"
+  env:
+    JAVA_OPTS: -Xmx3g
+  displayName: Scan checkout dependencies with OWASP Dependency-Check
+
+- publish: $(dependencyReports)
+  artifact: dependency-check-$(Build.BuildId)-$(System.JobAttempt)
+  displayName: Publish dependency reports
 
 - task: DotNetCoreCLI@2
   inputs:
@@ -65,22 +96,52 @@ steps:
     projects: '$(solution)'
     arguments: '-c $(buildConfiguration)'
 
-- task: DotNetCoreCLI@2
-  displayName: 'dotnet test'
+- pwsh: |
+    $wheel = "$(Agent.TempDirectory)/coverage-7.16.2-py3-none-any.whl"
+    $sha256 = '11d28e9123a9156cb405d8d27b44256c9a58fb5decc2073a8f17862057e3aa0f'
+    Invoke-WebRequest -Uri 'https://files.pythonhosted.org/packages/3f/0c/7a64e1ac90541a8edf50daef0914848011fb057a5bf55284a4811e21939a/coverage-7.16.2-py3-none-any.whl' -OutFile $wheel -MaximumRetryCount 3
+    if ((Get-FileHash $wheel -Algorithm SHA256).Hash -ne $sha256) { throw 'Coverage wheel checksum mismatch' }
+    $env:PYTHONPATH = $wheel
+    $env:PYTHONDONTWRITEBYTECODE = '1'
+    $env:COVERAGE_FILE = "$(Agent.TempDirectory)/.coverage-$(System.JobId)-$(System.JobAttempt)"
+    python -m coverage run --branch --include='scripts/*.py' -m unittest discover -s scripts
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    python -m coverage run --branch --append --include='scripts/*.py' scripts/check_coverage.py "$(coverageRun)"
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    python -m coverage xml -o "$(coverageRun)/python-coverage.xml"
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    foreach ($file in 'scripts/check_coverage.py', 'scripts/test_check_coverage.py') {
+      python -m coverage report --precision=2 --fail-under=81 $file
+      if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    }
+  displayName: Verify store and guard tests with over 80% coverage
+
+- task: PublishTestResults@2
+  condition: succeededOrFailed()
   inputs:
-    command: test
-    projects: '$(solution)'
-    arguments: '--no-restore --no-build -c $(buildConfiguration) --collect:"XPlat Code Coverage"'
-    
+    testResultsFormat: VSTest
+    searchFolder: '$(coverageRun)'
+    testResultsFiles: '*.trx'
+    failTaskOnFailedTests: true
+    failTaskOnMissingResultsFile: true
+
+- task: PublishCodeCoverageResults@2
+  condition: succeededOrFailed()
+  inputs:
+    summaryFileLocation: '$(coverageRun)/*/coverage.cobertura.xml'
+    failIfCoverageEmpty: true
+
 - task: reportgenerator@4
   inputs:
-    reports: '$(Agent.TempDirectory)\**\coverage.cobertura.xml'
-    targetdir: '$(Agent.TempDirectory)\'
+    reports: '$(coverageRun)/*/coverage.cobertura.xml'
+    targetdir: '$(coverageRun)/reports'
     reporttypes: 'SonarQube'
 
-- task: SonarCloudAnalyze@1
+- task: SonarQubeAnalyze@7
+  inputs:
+    jdkversion: 'JAVA_HOME_21_X64'
 
-- task: SonarCloudPublish@1
+- task: SonarQubePublish@7
   inputs:
     pollingTimeoutSec: '300'
 

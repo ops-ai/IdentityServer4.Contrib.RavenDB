@@ -53,6 +53,62 @@ namespace IdentityServer4.Contrib.RavenDB.Tests
             _userConsent = new DefaultUserConsentStore(_store, new PersistentGrantSerializer(), _handleGenerationService, _loggerFactory.CreateLogger<DefaultUserConsentStore>());
         }
 
+        [Fact]
+        public async Task GrantRevocationMatchesAllFilterFieldsAndStaysInConfiguredDatabase()
+        {
+            var fallback = new RavenDBPersistedGrantStore(new PersistentGrantSerializer(),
+                _loggerFactory.CreateLogger<RavenDBPersistedGrantStore>(), _documentStore, null);
+            static PersistedGrant Grant(string key) => new PersistedGrant
+            {
+                Key = key, SubjectId = "alice", ClientId = "web", SessionId = "one", Type = "refresh_token"
+            };
+
+            await fallback.StoreAsync(Grant("target"));
+            Assert.Null(await _store.GetAsync("target"));
+            await _store.StoreAsync(Grant("target"));
+            var subject = Grant("subject");
+            subject.SubjectId = "bob";
+            var client = Grant("client");
+            client.ClientId = "mobile";
+            var session = Grant("session");
+            session.SessionId = "two";
+            var type = Grant("type");
+            type.Type = "reference_token";
+            var retained = new[] { subject, client, session, type };
+            foreach (var grant in retained)
+                await _store.StoreAsync(grant);
+
+            var filter = new PersistedGrantFilter
+            {
+                SubjectId = "alice", ClientId = "web", SessionId = "one", Type = "refresh_token"
+            };
+            Assert.Equal("target", Assert.Single(await _store.GetAllAsync(filter)).Key);
+            await Assert.ThrowsAsync<ArgumentException>(() => _store.RemoveAllAsync(null));
+            Assert.NotNull(await _store.GetAsync("target"));
+
+            await _store.RemoveAllAsync(filter);
+
+            Assert.Null(await _store.GetAsync("target"));
+            Assert.Equal("target", (await fallback.GetAsync("target")).Key);
+            foreach (var grant in retained)
+                Assert.Equal(grant.Key, (await _store.GetAsync(grant.Key)).Key);
+        }
+
+        [Fact]
+        public async Task OnlyExpiringGrantsHaveRavenExpirationMetadata()
+        {
+            var expiry = new DateTime(2099, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            await _store.StoreAsync(new PersistedGrant { Key = "expiring", Expiration = expiry });
+            await _store.StoreAsync(new PersistedGrant { Key = "permanent" });
+
+            using var session = _documentStore.OpenSession(database);
+            var expiring = session.Load<PersistedGrant>("PersistedGrants/expiring");
+            var permanent = session.Load<PersistedGrant>("PersistedGrants/permanent");
+            Assert.Equal(expiry, expiring.Expiration);
+            Assert.Equal(expiry.ToString("O"), session.Advanced.GetMetadataFor(expiring)["@expires"]);
+            Assert.False(session.Advanced.GetMetadataFor(permanent).ContainsKey("@expires"));
+        }
+
         [Fact(DisplayName = "StoreAuthorizationCodeAsync should persist grant")]
         public async Task StoreAuthorizationCodeAsync_should_persist_grant()
         {
