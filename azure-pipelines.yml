@@ -10,6 +10,7 @@ pool:
 variables:
   solution: 'src/IdentityServer4.Contrib.RavenDB.sln'
   buildConfiguration: 'Release'
+  dependencyReports: '$(Agent.TempDirectory)/dependencies-$(Build.BuildId)-$(System.JobId)-$(System.JobAttempt)'
   coverageRun: '$(Agent.TempDirectory)/coverage-$(Build.BuildId)-$(System.JobId)-$(System.JobAttempt)'
 
 steps:
@@ -39,18 +40,54 @@ steps:
     extraProperties: |
       sonar.qualitygate.wait=true
       sonar.qualitygate.timeout=300
-      sonar.dependencyCheck.reportPath=$(Agent.BuildDirectory)\dependency-check-report.xml
-      sonar.dependencyCheck.htmlReportPath=$(Agent.BuildDirectory)\dependency-check-report.html
+      sonar.dependencyCheck.reportPath=$(dependencyReports)/dependency-check-report.xml
+      sonar.dependencyCheck.htmlReportPath=$(dependencyReports)/dependency-check-report.html
       sonar.coverageReportPaths=$(coverageRun)/reports/SonarQube.xml
       sonar.coverage.exclusions="**Tests*.cs"
 
-- task: dependency-check-build-task@5
-  inputs:
-    projectName: '$(Build.DefinitionName)'
-    scanPath: '$(build.artifactstagingdirectory)'
-    format: 'ALL'
-    additionalArguments: '--disableBundleAudit --disableRubygems --disableNodeJS --disablePyPkg --disablePyDist --out "$(Agent.BuildDirectory)"'
-  continueOnError: true
+- pwsh: |
+    $env:JAVA_HOME = $env:JAVA_HOME_21_X64
+    if (!(Test-Path "$env:JAVA_HOME/bin/java.exe")) { throw 'JDK 21 is required' }
+    $version = '13.0.0'
+    $sha256 = '44d920d1ec03e948df862a253f0912782a31b9beee8a7c8895b9cb95760176ed'
+    $tool = New-Item -ItemType Directory -Path "$(Agent.TempDirectory)/odc-$(System.JobId)-$(System.JobAttempt)"
+    $archive = Join-Path $tool 'odc.zip'
+    Invoke-WebRequest -Uri "https://github.com/dependency-check/DependencyCheck/releases/download/v$version/dependency-check-$version-release.zip" -OutFile $archive -MaximumRetryCount 3
+    if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $sha256) { throw 'Dependency-Check checksum mismatch' }
+    Expand-Archive $archive -DestinationPath $tool
+
+    $project = 'RavenDB-$(Build.BuildId)-$(System.JobAttempt)'
+    $reports = New-Item -ItemType Directory -Path '$(dependencyReports)'
+    $feed = 'https://dependency-check.github.io/DependencyCheck_Builder/nvd_cache/nvdcve-{0}.json.gz'
+    & (Join-Path $tool "dependency-check/bin/dependency-check.bat") --project $project --scan src --out $reports.FullName `
+      --format ALL --nvdDatafeed $feed --exclude '**/bin/**' --exclude '**/obj/**' --exclude '**/TestResults/**' `
+      --disableBundleAudit --disableRubygems --disableNodeJS --disablePyPkg --disablePyDist
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+    $prefix = Join-Path $reports 'dependency-check-report'
+    $json = Get-Content "$prefix.json" -Raw | ConvertFrom-Json
+    [xml]$xml = Get-Content "$prefix.xml" -Raw
+    $html = Get-Content "$prefix.html" -Raw
+    if ($json.projectInfo.name -ne $project -or $xml.analysis.projectInfo.name -ne $project -or
+        !$html.Contains($project) -or !$html.TrimEnd().EndsWith('</html>')) { throw 'Invalid dependency reports' }
+    $dependencies = $json.dependencies
+    $xmlDependencies = $xml.analysis.dependencies.dependency
+    if (!$dependencies.Count -or $dependencies.Count -ne $xmlDependencies.Count -or
+        (Compare-Object $dependencies.filePath $xmlDependencies.filePath)) {
+      throw 'Empty or inconsistent dependency reports'
+    }
+    $expected = git ls-files -- 'src/*.csproj' | Resolve-Path | ForEach-Object Path
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    $actual = $dependencies.filePath | Where-Object { $_ -like '*.csproj' } | Sort-Object -Unique
+    if (!$expected -or !$actual -or (Compare-Object $expected $actual)) { throw 'Incomplete .NET project scan' }
+    Write-Host "Verified $($dependencies.Count) dependencies for $project"
+  env:
+    JAVA_OPTS: -Xmx3g
+  displayName: Scan checkout dependencies with OWASP Dependency-Check
+
+- publish: $(dependencyReports)
+  artifact: dependency-check-$(Build.BuildId)-$(System.JobAttempt)
+  displayName: Publish dependency reports
 
 - task: DotNetCoreCLI@2
   inputs:
